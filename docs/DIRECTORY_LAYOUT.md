@@ -1,6 +1,6 @@
 # Repository organization
 
-NBA and MLB own their source, data, models, artifacts and tests. Cross-league
+NBA, NFL and MLB own their source, data, models, artifacts and tests. Cross-league
 services live in `shared/`. The repository root contains developer configuration,
 dependency lists, documentation and the two stable application launch wrappers.
 
@@ -24,13 +24,16 @@ NBA additionally owns `ledger/`, `forward.py`, `deployment/compose.yml` and opti
 `requirements-forward.txt`. MLB owns `db.py`, `grade.py`, `doctor.py` and
 `pipeline.py`. Historical MLB audit JSON lives in `mlb/data/ledgers/`; the files
 retain their original content and provenance.
+NFL owns `data_fetching/pbp_builder.py`, `data_fetching/odds.py` and the NumPy
+engine in `models/simulation/drive_mc.py`. Its daily CLI reuses the numeric
+PostgreSQL persistence interface currently located in `nba.ledger.db`.
 
 ## Shared components
 
 | Location | Responsibility |
 | --- | --- |
 | `shared/data_fetching/polymarket.py` | Existing public Polymarket event, quote and settlement client/CLI |
-| `shared/data_fetching/sportsbooks.py` | The Odds API authentication and request transport used by NBA and MLB |
+| `shared/data_fetching/sportsbooks.py` | The Odds API authentication and request transport used by NBA, NFL and MLB |
 | `shared/data_fetching/prizepicks.py` | League-independent, paginated projection client and parser; caller supplies league ID and stat mapping |
 | `shared/data_fetching/http.py` | Shared scraper sessions, headers and retry handling |
 | `shared/betting/math.py` | Odds conversion, de-vigging, consensus and Kelly functions |
@@ -39,7 +42,7 @@ retain their original content and provenance.
 | `shared/tests/` | Shared HTTP, Polymarket, PrizePicks, sportsbook transport and ownership checks |
 | `shared/web/` | Flask implementation, templates, CSS and web-specific tests |
 
-Shared transport and betting modules must not import NBA or MLB code. League
+Shared transport and betting modules must not import NBA, NFL or MLB code. League
 adapters can import shared code. The MLB PrizePicks consumer stays in
 `mlb/models/prediction/prizepicks.py`, with mapping and fixture selection in
 `mlb/data_fetching/prizepicks.py`; the shared client never imports its simulator
@@ -87,6 +90,8 @@ python -m shared.data_fetching.polymarket --moneylines --limit 3
 python -m nba.data_fetching.providers.odds
 python -m nba.models.prediction.features
 python -m nba.models.prediction.daily
+python -m nfl.data_fetching.pbp_builder --seasons 2025 2026
+python -m nfl.models.prediction.daily --dry-run
 python -m nba.data_fetching.build_backtest_data --seasons 2025-26
 python -m nba.data_fetching.enrich_moneylines
 python -m nba.models.training.model
@@ -96,6 +101,7 @@ docker compose --project-directory . -f nba/deployment/compose.yml up -d
 make install-dev
 make test
 make test-nba
+make test-nfl
 make test-mlb
 make test-shared
 make test-web
@@ -107,7 +113,7 @@ pytest/unittest suites without leaking their global test doubles into one anothe
 No training, live odds refresh, database reinitialization or trading is needed to
 verify this organization.
 
-See [NBA backtesting](../nba/docs/BACKTESTING.md) and
+See [NFL pipeline](../nfl/docs/PIPELINE.md), [NBA backtesting](../nba/docs/BACKTESTING.md) and
 [MLB pipeline](../mlb/docs/PIPELINE.md) for model and evaluation details. The saved
 legacy NBA NN and the reconstructed backtest dataset have different feature
 schemas; a directory change does not make those schemas compatible. Existing model

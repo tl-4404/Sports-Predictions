@@ -1,0 +1,5 @@
+# Optional NFL runtime, separate from NBA/MLB serving dependencies.
+-r ../requirements.txt
+nflreadpy>=0.1,<1
+pyarrow>=17
+psycopg[binary]>=3.2,<4

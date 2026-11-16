@@ -1,2 +1,5 @@
 -r requirements.txt
 pytest
+# NFL offline Parquet round trips and actual ledger JSON serialization.
+pyarrow>=17
+psycopg[binary]>=3.2,<4

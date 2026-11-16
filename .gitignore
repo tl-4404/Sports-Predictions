@@ -26,6 +26,10 @@ mlb/saved_models/*
 !mlb/saved_models/.gitkeep
 shared/data/*
 !shared/data/.gitkeep
+nfl/data/cache/*
+!nfl/data/cache/.gitkeep
+nfl/data/outputs/*
+!nfl/data/outputs/.gitkeep
 
 # Preserve the NBA artifacts that were versioned before the directory migration.
 !nba/data/outputs/current_games_features.csv

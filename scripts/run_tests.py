@@ -1,6 +1,6 @@
 """Run offline suites in isolated processes; legacy checks mutate module globals.
 
-Usage: python scripts/run_tests.py [--suite nba|mlb|shared|web]
+Usage: python scripts/run_tests.py [--suite nba|nfl|mlb|shared|web]
 Install requirements-dev.txt first. External network connections are blocked.
 """
 import argparse
@@ -12,6 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = {
     "nba": ROOT / "nba/tests",
+    "nfl": ROOT / "nfl/tests",
     "mlb": ROOT / "mlb/tests",
     "shared": ROOT / "shared/tests",
     "web": ROOT / "shared/web/tests",

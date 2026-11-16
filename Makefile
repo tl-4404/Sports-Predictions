@@ -71,11 +71,11 @@ backtest-data: $(VENV)                 ## build data: make backtest-data START=.
 install-dev: $(VENV)                   ## install serving + offline test dependencies
 	$(PIP) install -r requirements-dev.txt
 
-.PHONY: test test-nba test-mlb test-shared test-web
+.PHONY: test test-nba test-nfl test-mlb test-shared test-web
 test: $(VENV)                          ## run every offline suite in an isolated process
 	$(PY) scripts/run_tests.py
 
-test-nba test-mlb test-shared test-web: $(VENV) ## run tests owned by one component
+test-nba test-nfl test-mlb test-shared test-web: $(VENV) ## run tests owned by one component
 	$(PY) scripts/run_tests.py --suite $(patsubst test-%,%,$@)
 
 .PHONY: clean

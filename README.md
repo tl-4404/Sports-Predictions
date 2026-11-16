@@ -39,6 +39,13 @@ nba/                        NBA module
   ledger/                   PostgreSQL append-only ledger schema and migration scripts
   docs/                     NBA backtesting, data, and evaluation docs
   deployment/               NBA PostgreSQL Compose configuration
+nfl/                        NFL module
+  data/                     Parquet/JSON drive caches, fixture space, outputs
+  data_fetching/            nflreadpy PBP builder and shared sportsbook adapter
+  models/simulation/        Discrete NumPy drive Monte Carlo, regular-season OT
+  models/prediction/        Market-prior blending and quant_ledger daily CLI
+  tests/                    Offline simulator and pipeline integration suites
+  docs/                     NFL setup, probability semantics, and limitations
 mlb/                        MLB module
   data/                     Cache, fixtures, outputs, and audit ledgers
   data_fetching/            Statcast, StatsAPI, and odds adapters

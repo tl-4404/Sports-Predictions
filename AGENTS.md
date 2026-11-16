@@ -6,13 +6,16 @@ A Flask web app (SportsAid) with two prediction pipelines:
 - **NBA moneylines**: a PyTorch model generates win probabilities and surfaces +EV picks with injury flags for star players.
 
 ## Structure
-- `nba/` and `mlb/` own their league-specific code, data, saved artifacts and tests.
+- `nba/`, `nfl/` and `mlb/` own their league-specific code, data, saved artifacts and tests.
 - Each league uses `data/` for artifacts (`cache/`, `outputs/`, `fixtures/`),
   `data_fetching/` for builders/providers, `models/prediction/` and
   `models/training/` for source, `saved_models/` for serialized artifacts,
   `tests/` for offline regression suites, and `docs/` for league design notes.
 - NBA additionally has `ledger/`, `forward.py`, `deployment/compose.yml`, and
   `requirements-forward.txt`. MLB owns `pipeline.py`, `db.py`, `doctor.py`, and `grade.py`.
+- NFL owns `models/simulation/drive_mc.py`, its nflreadpy cache builder and
+  `models/prediction/daily.py`; it reuses the existing numeric ledger interface
+  in `nba.ledger.db`. See `nfl/docs/PIPELINE.md` for probability/settlement semantics.
 - `shared/data_fetching/` owns HTTP, Polymarket, sportsbook API transport and the
   league-independent PrizePicks parser. Shared modules do not import league code.
 - `shared/betting/math.py` owns odds, de-vigging, consensus and Kelly utilities.
@@ -20,7 +23,7 @@ A Flask web app (SportsAid) with two prediction pipelines:
 - `shared/data/sportsaid.db` is the single SQLite application database.
 - Root `app.py` and `run_pipeline.py` are compatibility launch wrappers.
 - `scripts/run_tests.py` runs isolated, network-blocked suites; `make test`
-  runs all, and `make test-nba|test-mlb|test-shared|test-web` select ownership.
+  runs all, and `make test-nba|test-nfl|test-mlb|test-shared|test-web` select ownership.
 - `docs/DIRECTORY_LAYOUT.md` contains the complete migration map and commands.
 
 ## Quick start
@@ -49,7 +52,7 @@ A Flask web app (SportsAid) with two prediction pipelines:
 - `ADMIN_EMAILS` — comma-separated emails allowed to view `/admin/tickets`
 
 ## Key conventions
-- Artifact paths come from `nba.paths`, `mlb.paths`, and `shared.paths`; never derive data locations from a module’s nesting or the current working directory. Use the approved locations in `docs/DIRECTORY_LAYOUT.md`
+- Artifact paths come from `nba.paths`, `nfl.paths`, `mlb.paths`, and `shared.paths`; never derive data locations from a module’s nesting or the current working directory. Use the approved locations in `docs/DIRECTORY_LAYOUT.md`
 - Serving-time MLB code (`shared/data_fetching/`, `prediction/`, `grade.py`) must not import pybaseball/statcast/torch — those are training-only
 - Prop tables are append-only; never UPDATE or DELETE line snapshots (CLV grading depends on history)
 - Edges are always computed against the de-vigged multi-book consensus, never a single book's vig-included price; minimum edge to flag a bet is `MIN_EDGE` (3%)
