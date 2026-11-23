@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Atomically import five SQLite tables into quant_ledger using psycopg 3.
+"""Atomically import five SQLite tables using psycopg 3.
 
 Requires DATABASE_URL and an initialized v2 ledger. Destination web/market tables
 must be empty. Source is read-only; no trigger bypasses or skipped conflicts.
@@ -13,7 +13,8 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-TABLES = ("users", "support_tickets", "saved_picks", "events", "prices")
+WEB_TABLES = ("users", "support_tickets", "saved_picks")
+TABLES = (*WEB_TABLES, "events", "prices")
 COLUMNS = {
     "users": ("id", "legacy_sqlite_id", "email", "password_hash", "created_at"),
     "support_tickets": ("id", "legacy_sqlite_id", "user_email", "subject", "category", "message", "created_at", "status"),
@@ -135,26 +136,33 @@ def build_batches(source, assume_naive_utc=False):
 
 def write_batches(conn, batches, batch_size=1000, dry_run=False):
     """All five tables commit together. Locks prevent concurrent duplicate imports."""
+    from psycopg.rows import tuple_row
+
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
     with conn.transaction():
-        with conn.cursor() as cur:
+        with conn.cursor(row_factory=tuple_row) as cur:
             cur.execute("SET LOCAL TIME ZONE 'UTC'")
             cur.execute("SET LOCAL lock_timeout = '10s'")
-            targets = ", ".join(f"quant_ledger.{t}" for t in TABLES)
-            cur.execute(f"LOCK TABLE {targets} IN ACCESS EXCLUSIVE MODE")
-            for table in TABLES:
-                cur.execute(f"SELECT EXISTS (SELECT 1 FROM quant_ledger.{table})")
+            # Serialize target discovery with the OMS installer, which can move the web tables.
+            cur.execute("SELECT pg_advisory_xact_lock(734920261)")
+            cur.execute("SELECT to_regclass('app_web.users') IS NOT NULL")
+            web_schema = "app_web" if cur.fetchone()[0] else "quant_ledger"
+            targets = {table: f"{web_schema if table in WEB_TABLES else 'quant_ledger'}.{table}"
+                       for table in TABLES}
+            cur.execute(f"LOCK TABLE {', '.join(targets.values())} IN ACCESS EXCLUSIVE MODE")
+            for target in targets.values():
+                cur.execute(f"SELECT EXISTS (SELECT 1 FROM {target})")
                 if cur.fetchone()[0]:
-                    raise ValueError(f"Destination quant_ledger.{table} is not empty; import refused")
+                    raise ValueError(f"Destination {target} is not empty; import refused")
             for table in ("users", "support_tickets", "events", "saved_picks", "prices"):
                 columns = COLUMNS[table]
-                statement = (f"INSERT INTO quant_ledger.{table} ({', '.join(columns)}) "
+                statement = (f"INSERT INTO {targets[table]} ({', '.join(columns)}) "
                              f"VALUES ({', '.join(['%s'] * len(columns))})")
                 rows = batches[table]
                 for offset in range(0, len(rows), batch_size):
                     cur.executemany(statement, rows[offset:offset+batch_size])
-                cur.execute(f"SELECT count(*) FROM quant_ledger.{table}")
+                cur.execute(f"SELECT count(*) FROM {targets[table]}")
                 if cur.fetchone()[0] != len(rows):
                     raise RuntimeError(f"Row-count verification failed for {table}")
             if dry_run:

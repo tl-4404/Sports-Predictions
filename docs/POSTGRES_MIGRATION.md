@@ -1,5 +1,32 @@
 # Quant ledger and SQLite import
 
+## Shadow OMS and web import
+
+If the database still uses the `nba_ledger` namespace, run the existing
+`python -m nba.forward init-db` upgrade first. Use a migration administrator
+to apply the OMS schema in a single transaction, then preview or run the web
+import with the same `DATABASE_URL`:
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f shared/ledger/schema.sql
+python scripts/migrate_sqlite_to_pg.py --dry-run
+python scripts/migrate_sqlite_to_pg.py
+```
+
+The OMS install renames existing prediction settlements to
+`quant_ledger.legacy_settlements` and moves any existing PostgreSQL web tables
+to `app_web`, preserving their rows and UUIDs. The import reads only the three
+SQLite web tables and accepts `--sqlite` for an alternate path. Each table's
+`legacy_sqlite_id` identifies rows from that SQLite database across reruns.
+Use the same SQLite source for incremental reruns. The five-table importer
+below remains available for a full legacy import into empty destinations,
+including market events and prices.
+
+Set `SHADOW_TEST_DATABASE_URL` to a disposable empty PostgreSQL database and
+run `make test-shared` to exercise the database integration tests. The test
+connection needs schema and role creation privileges. Tests roll back their DDL
+and data. The Flask connection layer still reads SQLite.
+
 The repository for this work is `/Users/tonylin/Sports Prediction Platform`.
 `app.py` delegates to `shared/web/app.py`, where the SQLite schema is defined.
 

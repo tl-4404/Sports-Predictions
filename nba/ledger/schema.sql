@@ -71,7 +71,7 @@ CREATE TABLE quant_ledger.predictions (
     decision_reason text NOT NULL,
     UNIQUE (run_id, snapshot_id, source, producer_model, producer_version)
 );
-CREATE TABLE quant_ledger.settlements (
+CREATE TABLE quant_ledger.legacy_settlements (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     run_id uuid NOT NULL REFERENCES quant_ledger.runs(id),
     market_slug text NOT NULL,
@@ -80,7 +80,7 @@ CREATE TABLE quant_ledger.settlements (
     long_payout numeric NOT NULL CHECK (long_payout BETWEEN 0 AND 1),
     raw_response jsonb NOT NULL
 );
-CREATE INDEX market_result_lookup ON quant_ledger.settlements (market_slug, observed_at DESC);
+CREATE INDEX market_result_lookup ON quant_ledger.legacy_settlements (market_slug, observed_at DESC);
 
 -- Defence in depth: storage callers cannot rewrite or backdate an accepted forecast.
 CREATE FUNCTION quant_ledger.validate_prediction() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -119,6 +119,8 @@ CREATE TRIGGER validate_prediction BEFORE INSERT ON quant_ledger.predictions
     FOR EACH ROW EXECUTE FUNCTION quant_ledger.validate_prediction();
 
 -- UUIDs are supplied by callers. Original SQLite IDs remain traceable.
+DO $$ BEGIN
+IF to_regclass('app_web.users') IS NULL THEN
 CREATE TABLE quant_ledger.users (
     id uuid PRIMARY KEY,
     legacy_sqlite_id bigint UNIQUE,
@@ -151,6 +153,8 @@ CREATE TABLE quant_ledger.saved_picks (
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX idx_saved_picks_user ON quant_ledger.saved_picks(user_id);
+END IF;
+END $$;
 -- Event versions append; source IDs are indexed but not unique.
 CREATE TABLE quant_ledger.events (
     event_id uuid PRIMARY KEY,
@@ -177,10 +181,10 @@ CREATE TABLE quant_ledger.prices (
 CREATE INDEX idx_prices_event ON quant_ledger.prices(event_id, as_of DESC);
 CREATE INDEX idx_prices_market ON quant_ledger.prices(market, as_of DESC);
 
-CREATE FUNCTION quant_ledger.reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN RAISE EXCEPTION 'NBA ledger is append-only; append a new observation instead'; END $$;
+CREATE OR REPLACE FUNCTION quant_ledger.reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION 'quant_ledger is strictly append-only'; END $$;
 DO $$ DECLARE t text; BEGIN
-    FOREACH t IN ARRAY ARRAY['runs','run_events','market_snapshots','forecast_attempts','predictions','settlements','events','prices'] LOOP
+    FOREACH t IN ARRAY ARRAY['runs','run_events','market_snapshots','forecast_attempts','predictions','legacy_settlements','events','prices'] LOOP
         EXECUTE format('CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE ON quant_ledger.%I FOR EACH ROW EXECUTE FUNCTION quant_ledger.reject_mutation()', t);
         EXECUTE format('CREATE TRIGGER immutable_table BEFORE TRUNCATE ON quant_ledger.%I FOR EACH STATEMENT EXECUTE FUNCTION quant_ledger.reject_mutation()', t);
     END LOOP;
@@ -229,6 +233,6 @@ LEFT JOIN LATERAL (
     ORDER BY q.observed_at DESC, q.recorded_at DESC, q.id DESC LIMIT 1
 ) c ON true
 LEFT JOIN LATERAL (
-    SELECT z.long_payout, z.observed_at FROM quant_ledger.settlements z
+    SELECT z.long_payout, z.observed_at FROM quant_ledger.legacy_settlements z
     WHERE z.market_slug = s.market_slug ORDER BY z.observed_at DESC, z.id DESC LIMIT 1
 ) r ON true;

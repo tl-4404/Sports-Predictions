@@ -41,6 +41,10 @@ def initialize(conn):
         if not versions:
             conn.execute((schema_dir / "schema.sql").read_text())
             conn.execute("INSERT INTO quant_ledger.migrations (version) VALUES (1), (2)")
+            if conn.execute("SELECT to_regclass('quant_ledger.order_intents') IS NOT NULL AS oms").fetchone()["oms"]:
+                from shared.ledger.db import initialize as initialize_oms
+
+                initialize_oms(conn)
         elif versions == {1}:
             conn.execute((schema_dir / "upgrade_quant_ledger.sql").read_text())
         elif versions != {1, 2}:
@@ -123,26 +127,43 @@ def save_prediction(conn, *, run_id, snapshot_id, packet, forecast, inputs, raw_
 
 
 def save_settlement(conn, run_id, market_slug, response):
+    from psycopg import sql
+
     payout = decimal_value(response["settlement"], minimum=0, maximum=1)
     if response.get("slug") != market_slug:
         raise ValueError("Settlement does not match market")
     # Repeated grading is idempotent; actual provider corrections append new rows.
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (market_slug,))
-        previous = conn.execute("""SELECT long_payout FROM quant_ledger.settlements
-            WHERE market_slug=%s ORDER BY observed_at DESC,id DESC LIMIT 1""", (market_slug,)).fetchone()
+        table = _prediction_settlements(conn)
+        previous = conn.execute(sql.SQL("""SELECT long_payout FROM {}
+            WHERE market_slug=%s ORDER BY observed_at DESC,id DESC LIMIT 1""").format(table),
+            (market_slug,)).fetchone()
         if previous and previous["long_payout"] == payout:
             return False
-        conn.execute("""INSERT INTO quant_ledger.settlements (run_id,market_slug,long_payout,raw_response)
-                     VALUES (%s,%s,%s,%s)""", (run_id, market_slug, payout, jsonb(response)))
+        conn.execute(sql.SQL("""INSERT INTO {} (run_id,market_slug,long_payout,raw_response)
+                     VALUES (%s,%s,%s,%s)""").format(table), (run_id, market_slug, payout, jsonb(response)))
     return True
 
 
+def _prediction_settlements(conn):
+    from psycopg import sql
+
+    state = conn.execute("SELECT to_regclass('quant_ledger.legacy_settlements') IS NOT NULL AS renamed").fetchone()
+    return sql.Identifier("quant_ledger", "legacy_settlements" if state["renamed"] else "settlements")
+
+
 def tracked_markets(conn, *, unsettled_only=False):
-    where = "AND NOT EXISTS (SELECT 1 FROM quant_ledger.settlements z WHERE z.market_slug=s.market_slug)" if unsettled_only else ""
-    return conn.execute("""SELECT DISTINCT ON (s.market_slug) s.* FROM quant_ledger.market_snapshots s
-        WHERE EXISTS (SELECT 1 FROM quant_ledger.predictions p WHERE p.snapshot_id=s.id) """ + where +
-        " ORDER BY s.market_slug, s.observed_at DESC").fetchall()
+    query = """SELECT DISTINCT ON (s.market_slug) s.* FROM quant_ledger.market_snapshots s
+        WHERE EXISTS (SELECT 1 FROM quant_ledger.predictions p WHERE p.snapshot_id=s.id)"""
+    order = " ORDER BY s.market_slug, s.observed_at DESC"
+    if not unsettled_only:
+        return conn.execute(query + order).fetchall()
+
+    from psycopg import sql
+
+    where = " AND NOT EXISTS (SELECT 1 FROM {} z WHERE z.market_slug=s.market_slug)"
+    return conn.execute(sql.SQL(query + where + order).format(_prediction_settlements(conn))).fetchall()
 
 
 def report(conn, limit=100):
