@@ -1,0 +1,66 @@
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: sportsaid
+      POSTGRES_USER: sportsaid_admin
+      POSTGRES_PASSWORD: ${SPORTSAID_POSTGRES_PASSWORD:-local_admin}
+      SHADOW_WEB_PASSWORD: ${SHADOW_WEB_PASSWORD:-local_web}
+      SHADOW_SCHEDULER_PASSWORD: ${SHADOW_SCHEDULER_PASSWORD:-local_scheduler}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./shared/ledger/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./deployment/postgres-roles.sql:/docker-entrypoint-initdb.d/02-roles.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sportsaid_admin", "-d", "sportsaid"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  web:
+    build: .
+    ports:
+      - "127.0.0.1:${SPORTSAID_WEB_PORT:-5000}:5000"
+    environment:
+      DATABASE_URL: postgresql://sportsaid_web:${SHADOW_WEB_PASSWORD:-local_web}@postgres:5432/sportsaid
+      SECRET_KEY: ${SECRET_KEY:-local-demo-session-key}
+      ADMIN_EMAILS: ${ADMIN_EMAILS:-}
+      SHADOW_MODE: ${SHADOW_MODE:-demo}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  scheduler:
+    build: .
+    command:
+      - sh
+      - -ec
+      - |
+        if [ "$$SHADOW_MODE" = demo ]; then python -m scripts.seed_demo; fi
+        exec python -m scheduler daemon
+    environment:
+      DATABASE_URL: postgresql://sportsaid_scheduler:${SHADOW_SCHEDULER_PASSWORD:-local_scheduler}@postgres:5432/sportsaid
+      SHADOW_MODE: ${SHADOW_MODE:-demo}
+      SHADOW_TIMEZONE: ${SHADOW_TIMEZONE:-America/New_York}
+      SHADOW_SHARP_BOOKS: ${SHADOW_SHARP_BOOKS:-pinnacle,circasports}
+      SHADOW_MATCHUP_PROFILES: ${SHADOW_MATCHUP_PROFILES:-}
+      SHADOW_MODEL_EXPORT: ${SHADOW_MODEL_EXPORT:-}
+      ODDS_API_KEY: ${ODDS_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      SHADOW_ANTHROPIC_MODEL: ${SHADOW_ANTHROPIC_MODEL:-claude-sonnet-4-6}
+      SHADOW_OPENAI_MODEL: ${SHADOW_OPENAI_MODEL:-gpt-4o-mini}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres-data:

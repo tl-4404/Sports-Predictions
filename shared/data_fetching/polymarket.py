@@ -256,5 +256,60 @@ def main():
     print(json.dumps(nba, indent=2))
 
 
+def discover_moneylines(sport, start, stop, *, page_size=50, max_pages=10):
+    """Yield active full-game markets in a timestamp window with explicit team IDs."""
+    from shared.forecasting.matchup import iso_datetime
+
+    contract_type = {
+        "NBA": "basketball_team_full_game_winner",
+        "MLB": "baseball_team_full_game_winner",
+    }[sport]
+    seen = set()
+    for page_number in range(max_pages):
+        page = fetch_league_events(sport.lower(), limit=page_size, offset=page_number * page_size)
+        for event in page["events"]:
+            if (event.get("active") is not True or not event.get("id")
+                    or any(event.get(flag) is True for flag in ("live", "ended", "closed"))):
+                continue
+            try:
+                starts_at = iso_datetime(event["startTime"])
+            except (KeyError, ValueError, AttributeError):
+                continue
+            if not start < starts_at < stop:
+                continue
+            for market in event.get("markets") or []:
+                if (market.get("sportsMarketTypeV2") != "SPORTS_MARKET_TYPE_MONEYLINE"
+                        or market.get("sportsMarketType") != contract_type
+                        or market.get("active") is not True or market.get("closed") is True):
+                    continue
+                if (market.get("gameStartTime")
+                        and iso_datetime(market["gameStartTime"]) != starts_at):
+                    continue
+                sides = market.get("marketSides") or []
+                if (len(sides) != 2 or not any(s.get("long") is True for s in sides)
+                        or not any(s.get("long") is False for s in sides)
+                        or not all((s.get("team") or {}).get("name") for s in sides)):
+                    continue
+                if market["slug"] not in seen:
+                    seen.add(market["slug"])
+                    yield event, market, starts_at
+        if len(page["events"]) < page_size:
+            return
+    raise RuntimeError(f"{sport} Polymarket discovery reached its page limit")
+
+
+def executable_moneyline(event, market):
+    """Read executable asks for the two teams, retaining exact source decimals."""
+    book = fetch_market_bbo(market["slug"])
+    quotes = moneyline_quotes(event, market, book)
+    bid = _usd_price(book.get("bestBid"))
+    ask = _usd_price(book.get("bestAsk"))
+    return [
+        (side["team"]["name"], side["long"],
+         (ask if side["long"] else 1 - bid) if quote["odds"] is not None else None)
+        for side, quote in zip(market["marketSides"], quotes, strict=True)
+    ]
+
+
 if __name__ == "__main__":
     main()

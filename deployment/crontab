@@ -1,0 +1,4 @@
+# Use with Cronie and the application runtime/database environment already exported.
+CRON_TZ=America/New_York
+0 5 * * * cd /app && python -m scheduler post_slate_clv_audit
+0 10 * * * cd /app && python -m scheduler morning_baseline_capture

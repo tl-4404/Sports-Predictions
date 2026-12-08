@@ -15,12 +15,10 @@ it. Defensive errors consume pitches without being charged as poor pitcher
 performance. Pitches per PA are sampled per outcome, while team fielding
 artifacts drive double-play and error probabilities.
 
-Known simplifications (documented on purpose):
-  * traffic, rather than runs allowed, drives performance-based early hooks
-  * base state remains coarse (runner on first only)
-  * sacrifice outs are folded into OUT_IN_PLAY
+Hits other than home runs advance existing runners one base. Earned runs
+exclude error-created runners and use a virtual third out to end eligibility.
+The inning model does not simulate the bullpen or score after the hook.
 """
-import math
 import os
 
 import numpy as np
@@ -29,7 +27,7 @@ MODEL_VERSION = "mc_pa_v2_artifacts_hook"
 LEAGUE = {"k": 0.223, "bb": 0.085, "hit": 0.212}
 
 # mean pitches per PA by outcome (Statcast-era averages)
-PITCHES_PER_PA = {"K": 4.8, "WALK": 5.5, "HIT": 3.5, "OUT": 3.6}
+PITCHES_PER_PA = np.array([4.8, 5.5, 3.5, 3.5, 3.6])  # K, BB, H, HR, out
 PITCH_SD = 1.4          # per-PA noise
 DP_PROB = 0.11          # P(double play | ball in play out, runner on 1st, <2 outs)
 MAX_OUTS = 27
@@ -103,20 +101,14 @@ def hook_probability(pitches, workload_center, batters_faced,
     pitcher-created poor performance.
     """
     workload_pressure = (pitches - workload_center) / 7.0
-    expected_reaches = batters_faced * expected_reach_rate
-    performance = 0.25 * (pitcher_reaches - expected_reaches)
-    inning_trouble = 0.8 * max(inning_pitcher_reaches - 2, 0)
-    tto_pressure = 0.35 if third_time else 0.0
-    score = workload_pressure + performance + inning_trouble + tto_pressure
-    score = min(max(score, -20.0), 20.0)
-    logistic = 1.0 / (1.0 + math.exp(-score))
-    if inning_end and pitches >= 40:
-        return float(logistic)
-    if pitches >= workload_center:
-        return float(0.20 * logistic)
-    if pitches >= 45 and inning_pitcher_reaches >= 3:
-        return float(0.20 * logistic)
-    return 0.0
+    performance = .25 * (pitcher_reaches - batters_faced * expected_reach_rate)
+    inning_trouble = .8 * np.maximum(inning_pitcher_reaches - 2, 0)
+    score = workload_pressure + performance + inning_trouble + .35 * np.asarray(third_time)
+    logistic = 1 / (1 + np.exp(-np.clip(score, -20, 20)))
+    eligible = (pitches >= workload_center) | ((pitches >= 45) & (inning_pitcher_reaches >= 3))
+    probability = np.where(np.asarray(inning_end) & (pitches >= 40), logistic,
+                           np.where(eligible, .2 * logistic, 0.))
+    return probability.item() if probability.ndim == 0 else probability
 
 
 def _credible_rate(rate, sample, prior, threshold):
@@ -162,99 +154,101 @@ def third_time_probs(base_probs, penalty=THIRD_TIME_PENALTY):
     return adjusted / adjusted.sum()
 
 
+def simulate_plate_appearances(probs, recent_pitch_counts=None, *, defense_context=None,
+                               third_time_penalty=THIRD_TIME_PENALTY, fatigue=0.,
+                               n_sims=1000, seed=None):
+    """Run independent starter states across a batch, returning K, outs, ER and pitches."""
+    probs = np.asarray(probs, dtype=float)
+    if (probs.ndim != 2 or probs.shape[0] == 0 or probs.shape[1] != 5 or n_sims < 1
+            or not np.isfinite(probs).all() or (probs < 0).any()
+            or not np.allclose(probs.sum(axis=1), 1) or not np.isfinite(third_time_penalty) or third_time_penalty >= 1
+            or not np.isfinite(fatigue) or fatigue < 0):
+        raise ValueError("Expected a complete lineup with valid PA probabilities and workload policy")
+    rng = np.random.default_rng(seed)
+    n_batters = probs.shape[0]
+    cdf = probs.cumsum(axis=1)
+    third_time_penalty = max(0., third_time_penalty)
+    later_probs = probs * [1 - third_time_penalty, 1 + third_time_penalty,
+                           1 + third_time_penalty, 1 + third_time_penalty, 1]
+    later_cdf = (later_probs / later_probs.sum(axis=1, keepdims=True)).cumsum(axis=1)
+    defense = defense_rates(defense_context)
+
+    history = np.asarray([] if recent_pitch_counts is None else recent_pitch_counts, dtype=float)
+    if not np.isfinite(history).all() or (history < 0).any():
+        raise ValueError("Expected finite, nonnegative pitch counts")
+    mean, sd = (float(history.mean()), max(float(history.std()), 6)) if history.size else (88., 10.)
+    centers = np.clip(rng.normal(mean - min(18 * fatigue, 15), sd, n_sims), 55, 118)
+    pitches = np.zeros(n_sims)
+    ks, outs, earned, virtual_outs, traffic, inning_traffic = (
+        np.zeros(n_sims, dtype=int) for _ in range(6)
+    )
+    # Three base-occupancy bit masks, and a parallel mask for earned runners.
+    bases = np.zeros(n_sims, dtype=np.int8)
+    clean_bases = np.zeros(n_sims, dtype=np.int8)
+    expected_traffic = probs[:, 1:4].sum(axis=1).mean()
+    active = np.arange(n_sims)
+    for faced in range(1, MAX_PITCHES + 1):
+        if not active.size:
+            break
+        third_time = faced > 2 * n_batters
+        row = (later_cdf if third_time else cdf)[(faced - 1) % n_batters, :4]
+        draw = rng.random((4, active.size))
+        outcome = (draw[0, :, None] >= row).sum(axis=1)
+        pitches[active] += np.maximum(1, rng.normal(PITCHES_PER_PA[outcome], PITCH_SD))
+        strikeout, walk, hit, homer, in_play = (outcome == col for col in range(5))
+        error = in_play & (draw[1] < defense["error"])
+        occupied = bases[active]
+        clean = clean_bases[active]
+        double = (in_play & ~error & ((occupied & 1) != 0) & (outs[active] % 3 < 2)
+                  & (draw[2] < defense["dp"]))
+        actual_outs = (strikeout | (in_play & ~error)).astype(int) + double
+        virtual_outs[active] += actual_outs + error
+        ks[active] += strikeout
+        outs[active] += actual_outs
+
+        forced = walk | error
+        second = forced & ((occupied & 1) != 0)
+        third = second & ((occupied & 2) != 0)
+        score_walk = third & ((clean & 4) != 0)
+        score_hit = hit & ((clean & 4) != 0)
+        score_homer = homer * (1 + ((clean & 1) != 0).astype(int)
+                               + ((clean & 2) != 0) + ((clean & 4) != 0))
+        eligible_runs = (virtual_outs[active] < 3) & ~error
+        earned[active] += eligible_runs * (score_walk.astype(int) + score_hit + score_homer)
+
+        forced_bases = occupied | 1 | (second.astype(int) << 1) | (third.astype(int) << 2)
+        forced_clean = (np.where(third, (clean & 2) << 1, clean & 4)
+                        | np.where(second, (clean & 1) << 1, clean & 2) | walk)
+        bases[active] = np.where(homer, 0, np.where(hit, ((occupied << 1) | 1) & 7,
+                                 np.where(forced, forced_bases, np.where(double, occupied & 6, occupied))))
+        clean_bases[active] = np.where(homer, 0, np.where(hit, ((clean << 1) | 1) & 7,
+                                       np.where(forced, forced_clean, np.where(double, clean & 6, clean))))
+
+        reached = walk | hit | homer
+        traffic[active] += reached
+        inning_traffic[active] += reached
+        inning_end = (outs[active] % 3 == 0) & (actual_outs > 0)
+        hook = hook_probability(pitches[active], centers[active], faced, traffic[active],
+                                inning_traffic[active], expected_traffic, third_time, inning_end)
+        ended = active[inning_end]
+        bases[ended] = clean_bases[ended] = inning_traffic[ended] = virtual_outs[ended] = 0
+        active = active[(outs[active] < MAX_OUTS) & (pitches[active] < MAX_PITCHES) & (draw[3] >= hook)]
+    return ks, outs, earned, pitches
+
+
 def simulate_starter(pitcher, lineup, recent_pitch_counts=None,
                      k_park=1.0, k_ump=1.0, k_form=1.0, k_arsenal=1.0,
                      defense_context=None, third_time_penalty=THIRD_TIME_PENALTY,
                      n_sims=10000, seed=None):
-    """Simulate n games; return (ks, outs) integer arrays of length n_sims."""
-    rng = np.random.default_rng(seed)
-    probs = build_matchup_probs(
-        pitcher, lineup, k_park, k_ump, k_form, k_arsenal
+    """Compatibility interface returning strikeouts and outs."""
+    base = build_matchup_probs(pitcher, lineup, k_park, k_ump, k_form, k_arsenal)
+    hr = base[:, 2] * (.031 / LEAGUE["hit"])
+    probs = np.column_stack((base[:, :2], base[:, 2] - hr, hr, base[:, 3]))
+    ks, outs, _, _ = simulate_plate_appearances(
+        probs, recent_pitch_counts, defense_context=defense_context,
+        third_time_penalty=third_time_penalty, n_sims=n_sims, seed=seed,
     )
-    n_batters = len(probs)
-    cdf = np.cumsum(probs, axis=1)  # per-batter outcome CDF
-    tto_cdf = np.cumsum(
-        np.array([third_time_probs(row, third_time_penalty) for row in probs]),
-        axis=1,
-    )
-    fielding = defense_rates(defense_context)
-
-    ks_out = np.zeros(n_sims, dtype=np.int64)
-    outs_out = np.zeros(n_sims, dtype=np.int64)
-
-    for s in range(n_sims):
-        workload_center = sample_pitch_limit(recent_pitch_counts, rng)
-        ks = outs = 0
-        pitches = 0.0
-        batter_idx = 0
-        runner_on_first = False
-        outs_in_inning = 0
-        pitcher_reaches = 0
-        inning_pitcher_reaches = 0
-        expected_reach_rate = min(pitcher["bb"] + pitcher["hit"], 0.95)
-
-        while outs < MAX_OUTS and pitches < MAX_PITCHES:
-            u = rng.random()
-            # The third trip begins after 18 completed lineup plate appearances.
-            row = (tto_cdf if batter_idx >= 2 * n_batters else cdf)[
-                batter_idx % n_batters
-            ]
-            if u < row[0]:
-                outcome = "K"
-            elif u < row[1]:
-                outcome = "WALK"
-            elif u < row[2]:
-                outcome = "HIT"
-            else:
-                outcome = "OUT"
-
-            pitches += max(rng.normal(PITCHES_PER_PA[outcome], PITCH_SD), 1.0)
-
-            if outcome == "K":
-                ks += 1
-                outs += 1
-                outs_in_inning += 1
-            elif outcome == "OUT":
-                if rng.random() < fielding["error"]:
-                    # An error extends the inning and costs pitches, but is not
-                    # pitcher-created traffic for the future hook model.
-                    runner_on_first = True
-                elif (runner_on_first and outs_in_inning < 2
-                      and rng.random() < fielding["dp"]):
-                    outs += 2
-                    outs_in_inning += 2
-                    runner_on_first = False
-                else:
-                    outs += 1
-                    outs_in_inning += 1
-            elif outcome == "WALK":
-                runner_on_first = True
-                pitcher_reaches += 1
-                inning_pitcher_reaches += 1
-            elif outcome == "HIT":
-                runner_on_first = True  # coarse: batter reaches, keep 1st occupied
-                pitcher_reaches += 1
-                inning_pitcher_reaches += 1
-
-            batter_idx += 1
-            inning_end = outs_in_inning >= 3
-            hook_p = hook_probability(
-                pitches, workload_center, batter_idx, pitcher_reaches,
-                inning_pitcher_reaches, expected_reach_rate,
-                third_time=batter_idx >= 2 * n_batters,
-                inning_end=inning_end,
-            )
-            if rng.random() < hook_p:
-                break
-            if outs_in_inning >= 3:
-                outs_in_inning = 0
-                runner_on_first = False
-                inning_pitcher_reaches = 0
-
-        ks_out[s] = ks
-        outs_out[s] = min(outs, MAX_OUTS)
-
-    return ks_out, outs_out
+    return ks, outs
 
 
 def prob_over(samples, line):

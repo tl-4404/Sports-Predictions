@@ -135,6 +135,7 @@ def fake_batter(bid, hand, season=None):
     return {"k": 0.22 + (bid % 3) * 0.02, "bb": 0.08, "hit": 0.21}
 
 data_today.get_schedule = fake_schedule
+data_today.get_home_plate_umpire = lambda _game_pk: None
 data_today.get_pitcher_profile = fake_profile
 data_today.get_batter_rates = fake_batter
 

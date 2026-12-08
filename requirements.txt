@@ -20,3 +20,10 @@ cloudscraper
 
 # LLM lanes (facts / Claude predictor / judge)
 anthropic
+
+# PostgreSQL ledger and container WSGI server
+psycopg[binary]>=3.2,<4
+gunicorn>=23,<27
+
+# Statcast feature builds and portable Parquet serving
+pyarrow>=17

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SportsAid Shadow Dashboard</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='shadow.css') }}">
+</head>
+<body>
+<main>
+  <header>
+    <a class="brand" href="/">SportsAid</a>
+    <p>{{ "Demo data" if mode == "demo" else "Live market data" }} · Paper trading</p>
+  </header>
+  <h1>Shadow dashboard</h1>
+  {% if unavailable %}
+  <p role="status">The ledger is temporarily unavailable.</p>
+  {% else %}
+  {% macro pct(v) -%}{{ "—" if v is none else "%.1f%%"|format(v * 100) }}{%- endmacro %}
+  {% macro points(v) -%}{{ "—" if v is none else "%+.1f pp"|format(v * 100) }}{%- endmacro %}
+  {% macro units(v) -%}{{ "—" if v is none else "%+.4f"|format(v) }}{%- endmacro %}
+  <section aria-labelledby="performance">
+    <h2 id="performance">CLV &amp; settlement</h2>
+    <dl class="metrics">
+      <div><dt>Cumulative CLV</dt><dd>{{ points(audit.metrics.cumulative_clv) }}</dd></div>
+      <div><dt>Average CLV</dt><dd>{{ points(audit.metrics.average_clv) }}</dd></div>
+      <div><dt>Hit rate</dt><dd>{{ pct(audit.metrics.hit_rate) }}</dd></div>
+      <div><dt>PnL (units)</dt><dd>{{ units(audit.metrics.pnl_units) }}</dd></div>
+      <div><dt>Settled picks</dt><dd>{{ audit.metrics.settled }} / {{ audit.metrics.picks }}</dd></div>
+    </dl>
+  </section>
+  <section aria-labelledby="opportunities">
+    <h2 id="opportunities">+EV opportunities</h2>
+    <div class="table-wrap" tabindex="0">
+      <table>
+        <thead><tr><th>Selection</th><th>Ask</th><th>Shin fair</th><th>Neural</th><th>Simulation</th><th>Judged</th><th>Edge</th><th>Kelly</th><th>Judge</th></tr></thead>
+        <tbody>
+        {% for row in opportunities %}
+          {% set home = row.details.home_selection %}
+          <tr>
+            <th scope="row">{{ row.selection }}<small>{{ row.sport }} · {{ row.starts_at|localtime }}</small></th>
+            <td>{{ pct(row.market_ask) }}</td><td>{{ pct(row.shin_fair) }}</td>
+            <td>{{ pct(row.details.neural_home if home else 1 - row.details.neural_home) }}</td>
+            <td>{{ pct(row.details.simulated_home if home else 1 - row.details.simulated_home) }}</td>
+            <td>{{ pct(row.judged_probability) }}</td><td class="edge">{{ points(row.edge) }}</td>
+            <td>{{ pct(row.kelly_fraction) }}</td><td>{{ row.judge_status }}</td>
+          </tr>
+        {% else %}<tr><td colspan="9">No upcoming selections meet the edge and judge thresholds.</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  <section aria-labelledby="audit">
+    <h2 id="audit">Pick audit log</h2>
+    <div class="table-wrap" tabindex="0">
+      <table>
+        <thead><tr><th>Selection</th><th>Entry</th><th>Closing fair</th><th>CLV</th><th>Outcome</th><th>PnL (units)</th></tr></thead>
+        <tbody>
+        {% for row in audit.picks %}
+          <tr>
+            <th scope="row">{{ row.selection }}<small>{{ row.sport }} · {{ row.starts_at|localtime }}</small></th>
+            <td>{{ pct(row.entry_price) }}</td><td>{{ pct(row.closing_fair) }}</td>
+            <td>{{ points(row.clv_delta) }}</td><td>{{ row.outcome or "Pending" }}</td>
+            <td>{{ units(row.pnl_units) }}</td>
+          </tr>
+        {% else %}<tr><td colspan="6">There are no shadow picks in the ledger yet.</td></tr>{% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+</main>
+</body>
+</html>

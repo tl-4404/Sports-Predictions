@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS quant_ledger.order_intents (
     line_value numeric,
     model_fair_prob numeric NOT NULL CHECK (model_fair_prob BETWEEN 0 AND 1),
     market_prior_prob numeric NOT NULL CHECK (market_prior_prob BETWEEN 0 AND 1),
-    target_price numeric NOT NULL CHECK (target_price BETWEEN 0.01 AND 0.99),
+    target_price numeric NOT NULL CHECK (target_price > 0 AND target_price < 1),
     order_type text NOT NULL CHECK (order_type IN ('MAKER', 'TAKER')),
     risk_units numeric NOT NULL CHECK (risk_units > 0 AND risk_units < 'Infinity'::numeric),
     book_best_bid numeric,
@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS quant_ledger.order_events (
     event_id uuid PRIMARY KEY,
     intent_id uuid NOT NULL REFERENCES quant_ledger.order_intents(intent_id),
     order_status text NOT NULL CHECK (order_status IN ('RESTING', 'FILLED', 'CANCELLED', 'EXPIRED')),
-    fill_price numeric CHECK (fill_price BETWEEN 0.01 AND 0.99),
+    fill_price numeric CHECK (fill_price > 0 AND fill_price < 1),
     fill_size_usd numeric,
     taker_fee_paid numeric DEFAULT 0.0,
     reason text,
@@ -97,6 +97,54 @@ CREATE TABLE IF NOT EXISTS quant_ledger.settlements (
 );
 CREATE INDEX IF NOT EXISTS settlements_latest_idx ON quant_ledger.settlements
     (sport, event_id, market_type, selection, line_value, settled_at DESC, settlement_id DESC);
+
+-- Existing OMS deployments had a one-cent lower bound on exchange prices.
+ALTER TABLE quant_ledger.order_intents DROP CONSTRAINT IF EXISTS order_intents_target_price_check;
+ALTER TABLE quant_ledger.order_intents ADD CONSTRAINT order_intents_target_price_check
+    CHECK (target_price > 0 AND target_price < 1);
+ALTER TABLE quant_ledger.order_events DROP CONSTRAINT IF EXISTS order_events_fill_price_check;
+ALTER TABLE quant_ledger.order_events ADD CONSTRAINT order_events_fill_price_check
+    CHECK (fill_price > 0 AND fill_price < 1);
+
+ALTER TABLE quant_ledger.closing_snapshots ADD COLUMN IF NOT EXISTS source_observed_at timestamptz;
+ALTER TABLE quant_ledger.closing_snapshots ADD COLUMN IF NOT EXISTS source_books text[];
+ALTER TABLE quant_ledger.settlements ADD COLUMN IF NOT EXISTS contract_payout numeric
+    CHECK (contract_payout BETWEEN 0 AND 1);
+
+CREATE TABLE IF NOT EXISTS quant_ledger.shadow_forecasts (
+    forecast_id uuid PRIMARY KEY,
+    intent_id uuid UNIQUE REFERENCES quant_ledger.order_intents(intent_id),
+    mode text NOT NULL CHECK (mode IN ('live', 'demo')),
+    sport text NOT NULL CHECK (sport IN ('NBA', 'MLB')),
+    provider_event_id text NOT NULL,
+    venue_slug text NOT NULL,
+    venue_long boolean NOT NULL,
+    selection text NOT NULL,
+    starts_at timestamptz NOT NULL,
+    observed_at timestamptz NOT NULL CHECK (observed_at < starts_at),
+    baseline_observed_at timestamptz NOT NULL CHECK (baseline_observed_at <= observed_at),
+    market_ask numeric NOT NULL CHECK (market_ask > 0 AND market_ask < 1),
+    fair_prob numeric NOT NULL CHECK (fair_prob BETWEEN 0 AND 1),
+    base_prob numeric NOT NULL CHECK (base_prob BETWEEN 0 AND 1),
+    model_prob numeric NOT NULL CHECK (model_prob BETWEEN 0 AND 1),
+    kelly_fraction numeric NOT NULL CHECK (kelly_fraction BETWEEN 0 AND 1),
+    judge_status text NOT NULL CHECK (judge_status IN ('KEEP', 'ADJUST', 'PASS')),
+    details jsonb NOT NULL,
+    recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    CHECK (mode <> 'live' OR recorded_at < starts_at),
+    CHECK ((judge_status <> 'PASS') OR (intent_id IS NULL AND kelly_fraction = 0)),
+    CHECK ((intent_id IS NOT NULL) = (kelly_fraction > 0))
+);
+CREATE INDEX IF NOT EXISTS shadow_forecasts_board_idx
+    ON quant_ledger.shadow_forecasts (mode, starts_at, observed_at DESC);
+
+CREATE TABLE IF NOT EXISTS quant_ledger.scheduled_job_runs (
+    job text NOT NULL,
+    mode text NOT NULL,
+    slate_date date NOT NULL,
+    completed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (job, mode, slate_date)
+);
 
 CREATE TABLE IF NOT EXISTS app_web.users (
     id uuid PRIMARY KEY,
@@ -189,6 +237,39 @@ LEFT JOIN LATERAL (
     FROM quant_ledger.settlements s
     WHERE s.sport = i.sport AND s.event_id = i.event_id AND s.market_type = i.market_type
       AND s.selection = i.selection AND s.line_value IS NOT DISTINCT FROM i.line_value
+    ORDER BY s.settled_at DESC, s.settlement_id DESC
+    LIMIT 1
+) s ON true;
+
+CREATE OR REPLACE VIEW quant_ledger.clv_audit_report AS
+SELECT f.forecast_id, i.intent_id, f.mode, f.sport, f.provider_event_id, f.venue_slug,
+       f.selection, f.starts_at, f.observed_at, f.market_ask AS entry_price, f.model_prob,
+       f.fair_prob AS entry_fair, f.kelly_fraction, f.judge_status, i.risk_units,
+       c.sharp_closing_fair_prob AS closing_fair, c.source_observed_at AS closing_observed_at,
+       c.source_books AS closing_books, s.outcome, s.settled_at, s.contract_payout,
+       c.sharp_closing_fair_prob - f.market_ask AS clv_delta,
+       CASE WHEN s.contract_payout IS NOT NULL
+            THEN (i.risk_units * s.contract_payout / f.market_ask) - i.risk_units
+       END AS pnl_units
+FROM quant_ledger.shadow_forecasts f
+JOIN quant_ledger.order_intents i ON i.intent_id = f.intent_id
+LEFT JOIN LATERAL (
+    SELECT c.sharp_closing_fair_prob, c.source_observed_at, c.source_books
+    FROM quant_ledger.closing_snapshots c
+    WHERE (c.sport, c.event_id, c.market_type, c.selection) =
+          (i.sport, i.event_id, i.market_type, i.selection)
+      AND c.line_value IS NOT DISTINCT FROM i.line_value
+      AND c.source_observed_at >= f.observed_at AND c.source_observed_at < f.starts_at
+    ORDER BY c.source_observed_at DESC, c.captured_at DESC, c.snapshot_id DESC
+    LIMIT 1
+) c ON true
+LEFT JOIN LATERAL (
+    SELECT s.outcome, s.settled_at, s.contract_payout
+    FROM quant_ledger.settlements s
+    WHERE (s.sport, s.event_id, s.market_type, s.selection) =
+          (i.sport, i.event_id, i.market_type, i.selection)
+      AND s.line_value IS NOT DISTINCT FROM i.line_value
+      AND s.contract_payout IS NOT NULL AND s.settled_at >= f.starts_at
     ORDER BY s.settled_at DESC, s.settlement_id DESC
     LIMIT 1
 ) s ON true;

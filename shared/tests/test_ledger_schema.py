@@ -218,7 +218,7 @@ def test_upgrade_preserves_legacy_settlements_and_web_ids(database, sqlite_sourc
     database.execute((PROJECT_ROOT / "nba/tests/fixtures/ledger_v1.sql").read_text())
     legacy.initialize(database)
     run_id = legacy.start_run(database, "grade", {})
-    observed_at = datetime.now(timezone.utc)
+    observed_at = database.execute("SELECT clock_timestamp() AS observed_at").fetchone()["observed_at"]
     packet = {
         "event_id": "legacy-game", "market_slug": "original", "observed_at": observed_at,
         "scheduled_start": observed_at + timedelta(hours=1), "pregame": True,

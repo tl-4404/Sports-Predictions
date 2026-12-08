@@ -1,8 +1,9 @@
 import csv
 import json
 import os
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import sqlite3
+from uuid import UUID, uuid4
 from flask import Flask, render_template, request, redirect, url_for, flash, g, abort
 from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -15,6 +16,12 @@ except ImportError:
     pass
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
+from shared.web import shadow
+
+app.config["DATABASE_URL"] = os.getenv("DATABASE_URL")
+app.config["SHADOW_MODE"] = os.getenv("SHADOW_MODE", "demo")
+app.register_blueprint(shadow.blueprint)
+app.teardown_appcontext(shadow.close_pg)
 # set SECRET_KEY in .env for production; the fallback is dev-only
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-only-insecure")
 
@@ -50,6 +57,33 @@ def get_db():
         conn.row_factory = sqlite3.Row
         g.db = conn
     return g.db
+
+def account_query(sql, parameters=()):
+    """The application account tables exist in either supported local store."""
+    if not shadow.database_url():
+        return get_db().execute(sql, parameters)
+    pg = shadow.get_pg()
+    if "account_search_path" not in g:
+        pg.execute("SET search_path TO app_web, pg_catalog")
+        g.account_search_path = True
+    return pg.execute(sql.replace("?", "%s"), parameters)
+
+
+def account_insert(table, columns, values, *, on_conflict=""):
+    # Table and column names are fixed at the route call sites.
+    if shadow.database_url():
+        columns, values = ("id", *columns), (uuid4(), *values)
+    placeholders = ", ".join("?" for _ in values)
+    return account_query(
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders}) {on_conflict}",
+        values,
+    )
+
+
+def account_commit():
+    if not shadow.database_url():
+        get_db().commit()
+
 
 # close db when not in use
 @app.teardown_appcontext
@@ -151,8 +185,17 @@ class User(UserMixin):
 # loads user
 @login_manager.user_loader
 def load_user(user_id):
-    db = get_db()
-    row = db.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if shadow.database_url():
+        if user_id.isdecimal():
+            row = account_query("SELECT * FROM users WHERE legacy_sqlite_id = ?", (int(user_id),)).fetchone()
+        else:
+            try:
+                identifier = UUID(user_id)
+            except ValueError:
+                return None
+            row = account_query("SELECT * FROM users WHERE id = ?", (identifier,)).fetchone()
+    else:
+        row = account_query("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     return User(row) if row else None
 
 # fix name mismatch
@@ -421,7 +464,7 @@ def american_to_prob(american):
 # globals (return currect year)
 @app.context_processor
 def inject_globals():
-    return {"current_year": datetime.utcnow().year}
+    return {"current_year": datetime.now(timezone.utc).year}
 
 # prob filter
 @app.template_filter("implied")
@@ -449,6 +492,8 @@ def localtime_filter(ts):
 # default page
 @app.route("/")
 def index():
+    if shadow.database_url():
+        return shadow.dashboard()
     db = get_db()
 
     leagues = ["NBA", "MLB"]
@@ -549,20 +594,16 @@ def register():
             flash("Email and password are required.", "error")
             return redirect(url_for("register"))
 
-        db = get_db()
-        # check if email is in use
-        existing = db.execute("SELECT 1 FROM users WHERE email = ?", (email,)).fetchone()
-        if existing:
+        inserted = account_insert(
+            "users", ("email", "password_hash", "created_at"),
+            (email, generate_password_hash(password), datetime.now().astimezone().isoformat()),
+            on_conflict="ON CONFLICT (email) DO NOTHING",
+        )
+        account_commit()
+        if not inserted.rowcount:
             flash("Email already registered.", "error")
             return redirect(url_for("register"))
-        # add user to db
-        db.execute(
-            "INSERT INTO users (email, password_hash, created_at) VALUES (?, ?, ?)",
-            (email, generate_password_hash(password), datetime.utcnow().isoformat())
-        )
-        db.commit()
-        # log user in
-        user = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        user = account_query("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         login_user(User(user))
         return redirect(url_for("index"))
 
@@ -576,8 +617,7 @@ def login():
         email = request.form["email"].strip().lower()
         password = request.form["password"]
 
-        db = get_db()
-        row = db.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        row = account_query("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         # check if email & password match
         if row and check_password_hash(row["password_hash"], password):
             login_user(User(row), remember=True)
@@ -599,9 +639,7 @@ def logout():
 @app.route("/my-card")
 @login_required
 def my_card():
-    db = get_db()
-    # query all saved picks for user
-    picks = db.execute("""
+    picks = account_query("""
         SELECT id, league, market, selection, odds_american, stake_cents, created_at
         FROM saved_picks
         WHERE user_id = ?
@@ -641,13 +679,13 @@ def picks_add():
         selection = f"{label} {line_str}" if line_str else label
     else:
         selection = f"{market} · {side}"
-    # save pick (add to user's card)
-    db = get_db()
-    db.execute("""
-        INSERT INTO saved_picks (user_id, game_id, league, market, selection, odds_american, stake_cents, notes, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (current_user.id, game_id, league, market, selection, odds, stake_cents, notes, datetime.utcnow().isoformat()))
-    db.commit()
+    account_insert(
+        "saved_picks", ("user_id", "game_id", "league", "market", "selection", "odds_american",
+                        "stake_cents", "notes", "created_at"),
+        (current_user.id, game_id, league, market, selection, odds, stake_cents, notes,
+         datetime.now().astimezone().isoformat()),
+    )
+    account_commit()
 
     flash(f"Added: {market} - {selection} @ {odds}", "success")
     return redirect(url_for("my_card"))
@@ -658,16 +696,15 @@ def picks_add():
 @app.route("/picks/delete", methods=["POST"])
 @login_required
 def picks_delete():
-    pick_id = request.form.get("pick_id", type=int)
-    if not pick_id:
+    try:
+        form_id = request.form.get("pick_id", "")
+        pick_id = UUID(form_id) if shadow.database_url() else int(form_id)
+    except ValueError:
         flash("Missing pick id.", "error")
         return redirect(url_for("my_card"))
-    db = get_db()
-    cur = db.execute(
-        "DELETE FROM saved_picks WHERE id = ? AND user_id = ?",
-        (pick_id, current_user.id),
-    )
-    db.commit()
+    cur = account_query("DELETE FROM saved_picks WHERE id = ? AND user_id = ?",
+                        (pick_id, current_user.id))
+    account_commit()
     if cur.rowcount:
         flash("Pick deleted.", "success")
     else:
@@ -694,16 +731,11 @@ def support():
         if not user_email or not subject or not message:
             flash("Email, subject, and message are required.", "error")
             return redirect(url_for("support"))
-        # save ticket
-        db = get_db()
-        db.execute(
-            """
-            INSERT INTO support_tickets (user_email, subject, category, message, created_at)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (user_email, subject, category, message, datetime.utcnow().isoformat())
+        account_insert(
+            "support_tickets", ("user_email", "subject", "category", "message", "created_at"),
+            (user_email, subject, category, message, datetime.now().astimezone().isoformat()),
         )
-        db.commit()
+        account_commit()
 
         flash("Thanks! Your ticket has been received. We'll email you soon.", "success")
         return redirect(url_for("support_success"))
@@ -722,15 +754,15 @@ def admin_tickets():
     # only allow-listed admins may read tickets (ADMIN_EMAILS in .env)
     if current_user.email.lower() not in ADMIN_EMAILS:
         abort(403)
-    db = get_db()
-    rows = db.execute("SELECT * FROM support_tickets ORDER BY id DESC LIMIT 100").fetchall()
+    rows = account_query("SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT 100").fetchall()
     return render_template("admin_tickets.html", rows=rows)
 
 def main():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with app.app_context():
-        init_db()
-    app.run(debug=True)
+    if not app.config["DATABASE_URL"]:
+        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with app.app_context():
+            init_db()
+    app.run(debug=False)
 
 
 if __name__ == "__main__":

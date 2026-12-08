@@ -37,3 +37,5 @@ nfl/data/outputs/*
 !nba/saved_models/feature_columns.csv
 !nba/saved_models/nba_model.pt
 !nba/saved_models/nba_scaler.joblib
+!nba/saved_models/shadow_win_fixture.pt
+!nba/saved_models/shadow_win_fixture.json

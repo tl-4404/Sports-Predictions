@@ -24,7 +24,9 @@ os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
 def offline(*args, **kwargs):
     raise RuntimeError('Network disabled during offline tests')
 socket.socket.connect = offline
+socket.socket.connect_ex = offline
 socket.create_connection = offline
+socket.getaddrinfo = offline
 if sys.argv[3] == 'pytest':
     import pytest
     raise SystemExit(pytest.main(['-q', '-p', 'no:cacheprovider', sys.argv[2]]))
